@@ -1,0 +1,29 @@
+\title{基于 Rust 的跨 GPU 二进制兼容技术}
+\author{黄京}
+\date{Dec 16, 2026}
+\maketitle
+GPU 生态的碎片化已经成为制约异构计算普及的最大瓶颈。NVIDIA、AMD、Intel 以及移动端芯片厂商各自维护着截然不同的指令集、驱动模型和运行时接口，开发者需要针对每一类硬件编写独立的代码路径，运维人员则需要维护多套部署脚本和兼容性矩阵。这种割裂直接导致了二进制分发困难和维护成本激增。Rust 语言凭借其零成本抽象、强类型系统和显式内存管理能力，为构建「一次编译，到处运行」的 GPU 抽象层提供了前所未有的语言级支持。本文将系统性地探讨如何借助 Rust 实现跨 GPU 的二进制兼容，涵盖技术路线、工程实践、性能权衡以及生态价值。\par
+\chapter{跨 GPU 二进制兼容的难点与目标}
+硬件抽象层面的差异构成了跨 GPU 兼容的首要障碍。NVIDIA 的 PTX 中间表示、AMD 的 GCN 指令集以及 Intel 的 Xe 架构在寄存器组织、内存一致性模型和同步原语上各不相同，任何试图屏蔽这些差异的抽象都必须在保持性能的前提下隐藏实现细节。软件栈的差异同样棘手：CUDA 运行时将驱动逻辑放在用户态，而 ROCm 则依赖内核态的 KFD 驱动；OpenCL 与 Vulkan 的 API 设计哲学也存在显著分歧，导致同一份算法在不同后端需要完全不同的资源管理策略。\par
+二进制分发的核心挑战在于 GPU 驱动无法被静态链接到最终可执行文件中。开发者必须在运行时通过 dlopen 或 LoadLibrary 动态加载厂商提供的共享库，并在符号解析失败时优雅地回退或报错。兼容性目标可以分三层定义：API 兼容要求同一份源码能够针对不同后端编译；ABI 兼容则追求生成一份二进制即可在多类 GPU 上运行；性能兼容则要求抽象带来的额外开销控制在可接受范围内，通常不超过 5\%{} 到 15\%{}。\par
+\chapter{Rust 语言特性带来的红利}
+Rust 的所有权模型消除了隐式垃圾回收的性能不确定性，使其特别适合编写高性能 GPU 运行时。开发者可以通过 Device、Queue、Kernel 等 trait 定义统一的硬件抽象接口，编译器会在单态化阶段为每种后端生成特化的代码路径，避免虚函数调用的开销。过程宏结合编译期代码生成能够自动完成 FFI 绑定与序列化逻辑，显著降低跨语言边界的维护负担。\par
+Cargo 的 feature flag 机制允许同一份源码通过条件编译同时支持 CUDA、Metal 和 Vulkan 后端。开发者只需在 Cargo.toml 中声明不同的 feature，并在代码中使用 cfg\_{}attr 属性即可实现内核入口的按需编译。Miri 等工具配合 unsafe 代码隔离策略，能够在宿主侧提前发现可能传播到 GPU 内存的越界访问，降低调试难度。\par
+\chapter{核心技术路线}
+\section{分层抽象设计}
+设备层负责枚举物理 GPU、查询特性支持并创建逻辑上下文。以 wgpu 为例，Adapter 对象封装了底层 Vulkan、Metal 或 DX12 的物理设备，开发者通过 request\_{}device 方法异步获取 Device 句柄，该过程会完成驱动加载、队列族选择和扩展特性协商。内存层抽象统一了 Buffer 与 Texture 的生命周期管理：wgpu 的 Buffer 使用统一的描述符类型，但在分配时会调用 cudaMalloc、hipMalloc 或 vkAllocateMemory 等厂商特定接口。执行层通过 Queue 提交 Kernel，内核本身以 SPIR-V 或 WGSL 等统一中间表示存储，运行时再 JIT 编译为目标 GPU 的本地指令。\par
+\section{二进制兼容实现}
+运行时加载策略采用延迟绑定：程序启动时并不立即链接 CUDA 或 ROCm 驱动，而是在首次调用相关 API 时通过 dlopen 加载共享库。若符号解析失败，运行时可回退到 Vulkan 软件实现或返回明确的错误码。内核分发格式推荐采用 SPIR-V 作为统一 IR，rust-gpu 项目能够将受限的 Rust 子集编译为 SPIR-V，运行时再由目标 GPU 驱动完成最终的指令生成。序列化层使用 rkyv 零拷贝序列化框架，将 Kernel 参数、Buffer 元数据以及跨设备事件信息打包成连续内存块，直接通过 PCIe 或 NVLink 透传。\par
+\section{安全性与隔离}
+GPU 地址空间越界检查可通过软件断言或硬件边界寄存器实现。在 Rust 侧，DeviceBox<T> 类型将所有权语义延伸到设备内存，编译器能够静态证明宿主与设备之间的数据流向，避免悬垂指针。沙箱执行方案可借助 Wasm 与 WASI-NN 规范，将 GPU 内核置于独立地址空间内执行，进一步降低潜在的内存破坏风险。\par
+\chapter{工程实践}
+\section{依赖生态与构建系统}
+wgpu 提供了跨平台的 WebGPU 实现，底层可对接 Vulkan、Metal 和 DX12；cudarc 与 hip-sys 分别封装了 CUDA 与 HIP 的原始 C API；rust-gpu 则将着色器编译流程集成到 cargo 构建管线中。在 Cargo.toml 中通过 feature 声明后端依赖，例如将 cuda 特性映射到 cudarc 库，开发者即可通过 cargo build --features cuda 切换后端。条件编译内核入口时，可使用 \#{}[cfg\_{}attr(feature = "cuda", kernel)] 属性宏，宏内部会展开为对应后端的入口符号与参数序列化代码。\par
+\section{性能评测与调优}
+微基准测试通常涵盖向量加法、矩阵乘法与 FFT 等计算密集型任务。通过对比原生 CUDA 与 wgpu 抽象层的执行时间，可以量化 JIT 编译、数据拷贝与同步开销各自占比。宏观基准则选用 Llama.cpp 的 GPU 后端或 hashcat 密码破解场景，观察端到端吞吐率变化。调优手段包括持久化 kernel cache 以避免重复 JIT、采用内存池减少 cudaMalloc 开销，以及使用异步流实现计算与拷贝重叠。\par
+\chapter{案例研究}
+开源领域，wgpu 已在 Firefox、Servo 和 Deno 中落地，成功将 WebGPU 规范带到桌面与移动平台。商业案例中，基于 Rust 的统一推理服务能够同时调度 NVIDIA Grace-Hopper 超节点与 AMD MI300X 集群，运维人员只需维护一份二进制即可覆盖异构硬件。学术界，AnyDSL 与 MCCL 等项目探索了将 Rust 作为异构编译器的宿主语言，通过多阶段编程实现领域特定优化。\par
+\chapter{挑战、权衡与路线图}
+尚未统一的 GPU 指令集意味着运行时编译仍是必要环节，抽象层必须持续跟踪各厂商的新特性并制定版本策略。GPU crash 的调试体验仍有待提升，目前尚缺乏将 PTX 或 GCN 程序计数器映射回 Rust 源码行号的成熟工具链。未来方向包括将 MLIR 集成到 rustc codegen 后端、推动硬件厂商原生支持 Rust 语言特性，以及对 GPU 内存模型进行形式化验证以保证抽象的正确性。\par
+\chapter{结论}
+Rust 的安全与抽象能力显著降低了跨 GPU 兼容所需的胶水代码量。分层抽象、统一 IR 与运行时加载的组合，真正实现了二进制级别的跨 GPU 分发。随着 wgpu、rust-gpu 等项目持续演进，开发者已可立即参与并贡献力量，共同推动异构计算生态走向统一。\par
